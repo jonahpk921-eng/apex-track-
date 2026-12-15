@@ -1,10 +1,24 @@
-
-
 import { useEffect, useRef, useState } from "react";
 import "./App.css";
 
-
 type SubjectIconKind = "car" | "plane" | "person" | "animal" | "all";
+
+type Detection = { bbox: number[]; class: string; score: number };
+
+// ---- AI settings -----------------------------------------------------------
+// Main subject detector (MediaPipe EfficientDet-Lite0). For more accuracy at the
+// cost of speed, try "efficientdet_lite2/float32" in this URL.
+const MODEL_URL =
+  "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite";
+// Face detector used for eye autofocus on people.
+const FACE_MODEL_URL =
+  "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite";
+const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm";
+// The eye box is only used when the face detector is at least this sure (0 to 1).
+const EYE_CONFIDENCE = 0.6;
+// Run the eye step every N detection passes. Raise to 2 if the phone feels slow.
+const EYE_EVERY_N = 1;
+// ---------------------------------------------------------------------------
 
 function SubjectIcon({ kind }: { kind: SubjectIconKind }) {
   const common = {
@@ -46,6 +60,10 @@ export default function App() {
   const targetLockedRef = useRef(false);
   const targetVisibleRef = useRef(false);
   const targetLabelRef = useRef({ className: "CAR", score: 0 });
+  // Eye autofocus for people: raw eye box, smoothed eye box, and frames since last confident eye.
+  const eyeBoxRef = useRef<number[] | null>(null);
+  const smoothedEyeRef = useRef<number[] | null>(null);
+  const eyeMissesRef = useRef(99);
   // Latest eligible detections let the user tap a visible candidate to choose it.
   const candidateBoxesRef = useRef<Array<{ bbox: number[]; className: string; score: number }>>([]);
   const confidenceRef = useRef(60);
@@ -95,6 +113,9 @@ export default function App() {
     targetVisibleRef.current = false;
     targetLabelRef.current = { className: "CAR", score: 0 };
     candidateBoxesRef.current = [];
+    eyeBoxRef.current = null;
+    smoothedEyeRef.current = null;
+    eyeMissesRef.current = 99;
   }, [videoURL, tracking, subjectType]);
 
   // AI detection updates the target when a new prediction is ready.
@@ -103,10 +124,13 @@ export default function App() {
 
     let active = true;
     let busy = false;
-    // Load only the model needed for the selected mode to reduce iPhone memory use.
+    // Detectors are loaded only while tracking is on, to keep iPhone memory use down.
     let model: any = null;
-    let tfModule: any = null;
-    let cocoSsdModule: any = null;
+    let faceDetector: any = null;
+    let fileset: any = null;
+    let lastVideoTime = -1;
+    let eyeTick = 0;
+    const cropCanvas = document.createElement("canvas");
 
     async function runDetection() {
       try {
@@ -115,23 +139,44 @@ export default function App() {
         while (active) {
           const video = videoRef.current;
 
-          if (video && video.readyState >= 2 && video.videoWidth > 0 && !busy) {
+          if (
+            video && video.readyState >= 2 && video.videoWidth > 0 && !busy &&
+            // Live camera: always analyze. Clips: only analyze frames not yet seen.
+            (liveCameraActive || video.currentTime !== lastVideoTime)
+          ) {
             busy = true;
             try {
               // Load the subject detector only when tracking is active.
               if (!model) {
                 setAiStatus("Loading subject detector...");
-                tfModule = await import("@tensorflow/tfjs");
-                await import("@tensorflow/tfjs-backend-webgl");
-                cocoSsdModule = await import("@tensorflow-models/coco-ssd");
-                await tfModule.setBackend("webgl");
-                await tfModule.ready();
-                model = await cocoSsdModule.load({ base: "lite_mobilenet_v2" });
-                if (!active) { try { model.dispose?.(); } catch {} return; }
+                const { FilesetResolver, ObjectDetector } = await import("@mediapipe/tasks-vision");
+                fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+                const makeOptions = (delegate: "GPU" | "CPU") => ({
+                  baseOptions: { modelAssetPath: MODEL_URL, delegate },
+                  runningMode: "VIDEO" as const,
+                  scoreThreshold: 0.1,
+                  maxResults: 15,
+                });
+                try {
+                  model = await ObjectDetector.createFromOptions(fileset, makeOptions("GPU"));
+                } catch {
+                  model = await ObjectDetector.createFromOptions(fileset, makeOptions("CPU"));
+                }
+                if (!active) { try { model.close?.(); } catch {} return; }
                 setAiStatus("AI loaded — scanning video");
               }
-              const predictions = await model.detect(video, 5);
+
+              lastVideoTime = video.currentTime;
+              const result = model.detectForVideo(video, performance.now());
               if (!active) break;
+
+              const predictions: Detection[] = (result.detections ?? [])
+                .filter((d: any) => d.categories?.length && d.boundingBox)
+                .map((d: any) => ({
+                  bbox: [d.boundingBox.originX, d.boundingBox.originY, d.boundingBox.width, d.boundingBox.height],
+                  class: String(d.categories[0].categoryName ?? ""),
+                  score: Number(d.categories[0].score ?? 0),
+                }));
 
               const subjectGroups: Record<string, string[]> = {
                 Cars: ["car", "truck", "bus", "motorcycle", "bicycle", "train", "boat"],
@@ -159,14 +204,14 @@ export default function App() {
                 score: p.score,
               }));
 
-              let bestSubject: (typeof subjects)[number] | null = null;
+              let bestSubject: Detection | null = null;
               const previous = targetBoxRef.current;
               const older = targetPreviousBoxRef.current;
 
-              // Only choose the highest-confidence vehicle before a target has been locked.
-              // Once locked, never jump to an unrelated vehicle just because the target is missed.
+              // Only choose the highest-confidence subject before a target has been locked.
+              // Once locked, never jump to an unrelated subject just because the target is missed.
               if (!targetLockedRef.current) {
-                bestSubject = subjects.reduce<(typeof subjects)[number] | null>(
+                bestSubject = subjects.reduce<Detection | null>(
                   (best, current) =>
                     best === null || current.score > best.score ? current : best,
                   null
@@ -258,7 +303,7 @@ export default function App() {
               } else {
                 targetMissesRef.current += 1;
                 // Keep the last target coordinates as an anchor, but hide the box when
-                // detections are missing. Do not acquire another car automatically.
+                // detections are missing. Do not acquire another subject automatically.
                 if (targetMissesRef.current >= 2) {
                   targetVisibleRef.current = false;
                 }
@@ -280,6 +325,85 @@ export default function App() {
                 } else {
                   setAiStatus("AI running — searching for target");
                 }
+              }
+
+              // ---- Eye autofocus for people -------------------------------------
+              // Look for a face inside the locked person's box. If the face detector is
+              // at least EYE_CONFIDENCE sure, track the nearer eye; otherwise the person
+              // box is drawn instead.
+              const personLocked =
+                targetLockedRef.current &&
+                targetVisibleRef.current &&
+                targetBoxRef.current !== null &&
+                targetLabelRef.current.className === "PERSON";
+
+              if (!personLocked) {
+                eyeBoxRef.current = null;
+                eyeMissesRef.current = 99;
+              } else if (eyeTick++ % EYE_EVERY_N === 0) {
+                let eyeFound = false;
+                try {
+                  if (!faceDetector) {
+                    const { FaceDetector } = await import("@mediapipe/tasks-vision");
+                    const faceOptions = (delegate: "GPU" | "CPU") => ({
+                      baseOptions: { modelAssetPath: FACE_MODEL_URL, delegate },
+                      runningMode: "IMAGE" as const,
+                      minDetectionConfidence: 0.5,
+                    });
+                    try {
+                      faceDetector = await FaceDetector.createFromOptions(fileset, faceOptions("GPU"));
+                    } catch {
+                      faceDetector = await FaceDetector.createFromOptions(fileset, faceOptions("CPU"));
+                    }
+                    if (!active) { try { faceDetector.close?.(); } catch {} return; }
+                  }
+
+                  const [bx, by, bw, bh] = targetBoxRef.current as number[];
+                  const cx = Math.max(0, bx);
+                  const cy = Math.max(0, by);
+                  const cw = Math.min(video.videoWidth - cx, bw);
+                  // The face is in the top part of a person's box, so only look there.
+                  const ch = Math.min(video.videoHeight - cy, bh * 0.5);
+
+                  if (cw > 24 && ch > 24) {
+                    const scale = Math.min(1, 384 / Math.max(cw, ch));
+                    cropCanvas.width = Math.max(1, Math.round(cw * scale));
+                    cropCanvas.height = Math.max(1, Math.round(ch * scale));
+                    cropCanvas
+                      .getContext("2d")
+                      ?.drawImage(video, cx, cy, cw, ch, 0, 0, cropCanvas.width, cropCanvas.height);
+
+                    const faceResult = faceDetector.detect(cropCanvas);
+                    const face = (faceResult.detections ?? [])
+                      .filter(
+                        (d: any) =>
+                          (d.categories?.[0]?.score ?? 0) >= EYE_CONFIDENCE &&
+                          (d.keypoints?.length ?? 0) >= 3
+                      )
+                      .sort((a: any, b: any) => b.categories[0].score - a.categories[0].score)[0];
+
+                    if (face) {
+                      const toVideo = (k: any): [number, number] => [cx + k.x * cw, cy + k.y * ch];
+                      const [rx, ry] = toVideo(face.keypoints[0]); // person's right eye
+                      const [lx, ly] = toVideo(face.keypoints[1]); // person's left eye
+                      const [nx, ny] = toVideo(face.keypoints[2]); // nose tip
+                      // The eye farther from the nose is the one closer to the camera.
+                      const useRight = Math.hypot(rx - nx, ry - ny) >= Math.hypot(lx - nx, ly - ny);
+                      const [ex, ey] = useRight ? [rx, ry] : [lx, ly];
+                      const size = Math.max(14, Math.hypot(rx - lx, ry - ly) * 0.5);
+                      eyeBoxRef.current = [ex - size / 2, ey - size / 2, size, size];
+                      eyeMissesRef.current = 0;
+                      eyeFound = true;
+                    }
+                  }
+                } catch (faceError) {
+                  console.warn("Eye detection issue; using the person box:", faceError);
+                }
+
+                if (!eyeFound) eyeMissesRef.current += 1;
+                setAiStatus(
+                  eyeMissesRef.current < 3 ? "Eye AF locked" : "Person box (eye not confident)"
+                );
               }
             } catch (detectionError) {
               // A single transient inference error should not kill the whole tracking loop.
@@ -307,7 +431,8 @@ export default function App() {
 
     return () => {
       active = false;
-      try { model?.dispose?.(); } catch {}
+      try { model?.close?.(); } catch {}
+      try { faceDetector?.close?.(); } catch {}
     };
   }, [tracking, videoURL, liveCameraActive]);
 
@@ -329,22 +454,24 @@ export default function App() {
           canvas.width = video.videoWidth;
           canvas.height = video.videoHeight;
         }
-        
-video.style.objectFit = "contain";
-const stage = canvas.parentElement as HTMLElement;
-if (getComputedStyle(stage).position === "static") stage.style.position = "relative";
-const vr = video.getBoundingClientRect();
-const sr = stage.getBoundingClientRect();
-const fit = Math.min(vr.width / video.videoWidth, vr.height / video.videoHeight);
-const dw = video.videoWidth * fit;
-const dh = video.videoHeight * fit;
-canvas.style.position = "absolute";
-canvas.style.right = "auto";
-canvas.style.bottom = "auto";
-canvas.style.left = `${vr.left - sr.left - stage.clientLeft + (vr.width - dw) / 2}px`;
-canvas.style.top = `${vr.top - sr.top - stage.clientTop + (vr.height - dh) / 2}px`;
-canvas.style.width = `${dw}px`;
-canvas.style.height = `${dh}px`;
+
+        // Pin the canvas exactly over the visible video picture (not the letterbox bars),
+        // so boxes line up with the subject on every screen size.
+        video.style.objectFit = "contain";
+        const stage = canvas.parentElement as HTMLElement;
+        if (getComputedStyle(stage).position === "static") stage.style.position = "relative";
+        const vr = video.getBoundingClientRect();
+        const sr = stage.getBoundingClientRect();
+        const fit = Math.min(vr.width / video.videoWidth, vr.height / video.videoHeight);
+        const dw = video.videoWidth * fit;
+        const dh = video.videoHeight * fit;
+        canvas.style.position = "absolute";
+        canvas.style.right = "auto";
+        canvas.style.bottom = "auto";
+        canvas.style.left = `${vr.left - sr.left - stage.clientLeft + (vr.width - dw) / 2}px`;
+        canvas.style.top = `${vr.top - sr.top - stage.clientTop + (vr.height - dh) / 2}px`;
+        canvas.style.width = `${dw}px`;
+        canvas.style.height = `${dh}px`;
 
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         const target = targetVisibleRef.current ? targetBoxRef.current : null;
@@ -384,9 +511,26 @@ canvas.style.height = `${dh}px`;
           const [x, y, width, height] = smoothBox;
           ctx.strokeStyle = boxColorRef.current;
           ctx.lineWidth = Math.max(2, canvas.width / 500);
-          ctx.strokeRect(x, y, width, height);
+
+          // People: draw the eye box when an eye was found confidently very recently,
+          // otherwise fall back to the box around the whole person.
+          const eye = eyeBoxRef.current;
+          const eyeActive =
+            !!eye && targetLabelRef.current.className === "PERSON" && eyeMissesRef.current < 3;
+          if (eye && eyeActive) {
+            const shown = smoothedEyeRef.current;
+            const eyeSmooth = shown
+              ? eye.map((value, index) => shown[index] + (value - shown[index]) * 0.6)
+              : [...eye];
+            smoothedEyeRef.current = eyeSmooth;
+            ctx.strokeRect(eyeSmooth[0], eyeSmooth[1], eyeSmooth[2], eyeSmooth[3]);
+          } else {
+            smoothedEyeRef.current = null;
+            ctx.strokeRect(x, y, width, height);
+          }
         } else {
           smoothedBoxRef.current = null;
+          smoothedEyeRef.current = null;
         }
       }
 
@@ -441,6 +585,10 @@ canvas.style.height = `${dh}px`;
     targetLockedRef.current = true;
     targetVisibleRef.current = true;
     targetLabelRef.current = { className: chosen.className, score: chosen.score };
+    // A new tap starts fresh: forget any eye from the previously selected subject.
+    eyeBoxRef.current = null;
+    smoothedEyeRef.current = null;
+    eyeMissesRef.current = 99;
     setTracking(true);
     setAiStatus(`Tap-selected: ${chosen.className} — tracking locked`);
   }
@@ -555,31 +703,25 @@ canvas.style.height = `${dh}px`;
               </div>
             )}
 
-            
-{(videoURL || liveCameraActive) && tracking && (
-  <>
-    <canvas
-      ref={canvasRef}
-      className="ai-canvas"
-      onClick={selectTargetAtTap}
-      aria-label="Tap a detected subject to select and track it"
-      title="Tap a detected subject to lock tracking"
-      style={{ touchAction: "manipulation", cursor: "crosshair", pointerEvents: "auto" }}
-    />
-  </>
-)}
+            {(videoURL || liveCameraActive) && tracking && (
+              <canvas
+                ref={canvasRef}
+                className="ai-canvas"
+                onClick={selectTargetAtTap}
+                aria-label="Tap a detected subject to select and track it"
+                title="Tap a detected subject to lock tracking"
+                style={{ touchAction: "manipulation", cursor: "crosshair", pointerEvents: "auto" }}
+              />
+            )}
 
-              
-
-
-          <div className="video-footer">
-            <span>INPUT: {liveCameraActive ? "LIVE CAMERA" : "LOCAL VIDEO"}</span>
-            <span>{liveCameraActive ? "CAMERA ACTIVE" : videoURL ? "CLIP READY" : "NO INPUT"}</span>
+            <div className="video-footer">
+              <span>INPUT: {liveCameraActive ? "LIVE CAMERA" : "LOCAL VIDEO"}</span>
+              <span>{liveCameraActive ? "CAMERA ACTIVE" : videoURL ? "CLIP READY" : "NO INPUT"}</span>
+            </div>
+            <p className="hint" role="status" aria-live="polite" style={{ margin: "8px 0 0", fontSize: "12px" }}>
+              {aiStatus}. Tap a visible outlined subject to select it.
+            </p>
           </div>
-          <p className="hint" role="status" aria-live="polite" style={{ margin: "8px 0 0", fontSize: "12px" }}>
-            {aiStatus}. Tap a visible outlined subject to select it.
-          </p>
-        </div>
         </div>
 
         <aside className="controls">
@@ -601,7 +743,7 @@ canvas.style.height = `${dh}px`;
                 aria-pressed={subjectType === type}
               >
                 <span className="subject-mode-icon" aria-hidden="true">
-                  <SubjectIcon kind={icon} />
+                  <SubjectIcon kind={icon as SubjectIconKind} />
                 </span>
                 <span>{type}</span>
               </button>
@@ -675,9 +817,6 @@ canvas.style.height = `${dh}px`;
                 } else {
                   videoRef.current.pause();
                 }
-              } else {
-                videoRef.current?.play();
-            
               }
             }}
           >
