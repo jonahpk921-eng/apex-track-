@@ -329,6 +329,22 @@ export default function App() {
           canvas.width = video.videoWidth;
           canvas.height = video.videoHeight;
         }
+        
+video.style.objectFit = "contain";
+const stage = canvas.parentElement as HTMLElement;
+if (getComputedStyle(stage).position === "static") stage.style.position = "relative";
+const vr = video.getBoundingClientRect();
+const sr = stage.getBoundingClientRect();
+const fit = Math.min(vr.width / video.videoWidth, vr.height / video.videoHeight);
+const dw = video.videoWidth * fit;
+const dh = video.videoHeight * fit;
+canvas.style.position = "absolute";
+canvas.style.right = "auto";
+canvas.style.bottom = "auto";
+canvas.style.left = `${vr.left - sr.left - stage.clientLeft + (vr.width - dw) / 2}px`;
+canvas.style.top = `${vr.top - sr.top - stage.clientTop + (vr.height - dh) / 2}px`;
+canvas.style.width = `${dw}px`;
+canvas.style.height = `${dh}px`;
 
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         const target = targetVisibleRef.current ? targetBoxRef.current : null;
@@ -348,7 +364,7 @@ export default function App() {
 
         if (target) {
           const displayed = smoothedBoxRef.current;
-          let alpha = 0.28;
+          let alpha = 0.5;
 
           if (displayed) {
             const centerMovement = Math.hypot(
@@ -356,8 +372,8 @@ export default function App() {
               target[1] + target[3] / 2 - (displayed[1] + displayed[3] / 2)
             );
             // Respond more quickly to larger changes, while filtering small jitter.
-            if (centerMovement > 35) alpha = 0.58;
-            else if (centerMovement > 12) alpha = 0.42;
+            if (centerMovement > 35) alpha = 0.85;
+            else if (centerMovement > 12) alpha = 0.7;
           }
 
           const smoothBox = displayed
