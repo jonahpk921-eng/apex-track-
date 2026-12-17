@@ -20,6 +20,77 @@ const EYE_CONFIDENCE = 0.6;
 const EYE_EVERY_N = 1;
 // ---------------------------------------------------------------------------
 
+// Mobile layout and full-screen preview styles. Kept here so this file is all you need to update.
+const APP_CSS = `
+html, body { max-width: 100%; overflow-x: hidden; -webkit-text-size-adjust: 100%; }
+.app button, .app label { -webkit-tap-highlight-color: transparent; }
+.video-stage { position: relative; }
+
+/* Full-screen button, floating on the preview */
+.fs-toggle {
+  position: absolute; top: 10px; right: 10px; z-index: 30;
+  min-height: 40px; padding: 0 14px; border-radius: 10px;
+  border: 1px solid rgba(255,255,255,0.35);
+  background: rgba(0,0,0,0.6); color: #fff;
+  font: inherit; font-size: 12px; font-weight: 700; letter-spacing: 0.08em;
+  cursor: pointer;
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+}
+
+/* Full-screen preview: fills the screen, boxes stay on top of the picture */
+.video-stage.is-fullscreen {
+  position: fixed !important; inset: 0 !important;
+  width: 100vw !important; height: 100vh !important; height: 100dvh !important;
+  max-width: none !important; max-height: none !important;
+  margin: 0 !important; padding: 0 !important; border: 0 !important;
+  border-radius: 0 !important; aspect-ratio: auto !important;
+  background: #000 !important; z-index: 9999 !important;
+  display: flex !important; align-items: center; justify-content: center;
+  overflow: hidden !important;
+}
+.video-stage.is-fullscreen video {
+  width: 100% !important; height: 100% !important;
+  max-width: none !important; max-height: none !important;
+  aspect-ratio: auto !important; border-radius: 0 !important;
+  object-fit: contain !important;
+}
+.video-stage.is-fullscreen .video-footer,
+.video-stage.is-fullscreen > .hint { display: none !important; }
+.video-stage.is-fullscreen .fs-toggle {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 10px);
+  right: calc(env(safe-area-inset-right, 0px) + 10px);
+}
+.fs-hud {
+  position: fixed; z-index: 30;
+  top: calc(env(safe-area-inset-top, 0px) + 10px);
+  left: calc(env(safe-area-inset-left, 0px) + 10px);
+  max-width: calc(100% - 170px);
+  display: flex; align-items: center; gap: 8px;
+}
+.fs-status {
+  min-width: 0; padding: 10px 12px; border-radius: 10px;
+  background: rgba(0,0,0,0.6); color: #fff; font-size: 12px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.fs-track {
+  flex: none; min-height: 40px; padding: 0 12px; border-radius: 10px;
+  border: 1px solid rgba(255,255,255,0.35);
+  background: rgba(0,0,0,0.6); color: #fff;
+  font: inherit; font-size: 12px; font-weight: 700; letter-spacing: 0.06em;
+  cursor: pointer;
+}
+
+/* Phones and small tablets: one column, bigger touch targets */
+@media (max-width: 860px) {
+  .workspace { display: flex !important; flex-direction: column !important; gap: 16px !important; }
+  .video-panel, .controls { width: 100% !important; max-width: 100% !important; min-width: 0 !important; box-sizing: border-box; }
+  .topbar { flex-wrap: wrap; gap: 8px; }
+  .hero h2 { font-size: clamp(30px, 10vw, 52px) !important; line-height: 1.05 !important; }
+  .app button, .upload-button, .toggle, .primary-button, .mode { min-height: 44px; }
+}
+`;
+
 function SubjectIcon({ kind }: { kind: SubjectIconKind }) {
   const common = {
     width: 25,
@@ -50,6 +121,7 @@ function SubjectIcon({ kind }: { kind: SubjectIconKind }) {
 export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const liveStreamRef = useRef<MediaStream | null>(null);
 
   // Raw AI target, previous target position, and smoothed display position.
@@ -78,6 +150,7 @@ export default function App() {
   const boxColor = `hsl(${boxHue}, 100%, 50%)`;
   const [subjectType, setSubjectType] = useState("Cars");
   const [aiStatus, setAiStatus] = useState("AI not started");
+  const [fullscreen, setFullscreen] = useState(false);
 
   // Keep the latest slider value available without restarting/reloading the AI model.
   useEffect(() => {
@@ -648,8 +721,67 @@ export default function App() {
     }
   }
 
+  // Full-screen preview. The preview always fills the screen with CSS (this works on iPhone).
+  // Where the browser also allows real full screen (Android, desktop, iPad), we use that too.
+  async function enterFullscreen() {
+    setFullscreen(true);
+    const el = stageRef.current as any;
+    try {
+      if (el?.requestFullscreen) await el.requestFullscreen();
+      else if (el?.webkitRequestFullscreen) await el.webkitRequestFullscreen();
+    } catch {
+      // Real full screen isn't available here; the CSS full-screen view is already showing.
+    }
+  }
+
+  async function exitFullscreen() {
+    setFullscreen(false);
+    try {
+      const doc = document as any;
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else if (doc.webkitFullscreenElement) await doc.webkitExitFullscreen();
+    } catch {
+      // Nothing to exit.
+    }
+  }
+
+  // If the person leaves real full screen with the browser's own gesture/key, sync our state.
+  useEffect(() => {
+    const onChange = () => {
+      const doc = document as any;
+      if (!document.fullscreenElement && !doc.webkitFullscreenElement) setFullscreen(false);
+    };
+    document.addEventListener("fullscreenchange", onChange);
+    document.addEventListener("webkitfullscreenchange", onChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", onChange);
+      document.removeEventListener("webkitfullscreenchange", onChange);
+    };
+  }, []);
+
+  // While full screen: stop the page behind from scrolling, and let Escape close it.
+  useEffect(() => {
+    if (!fullscreen) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") void exitFullscreen();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [fullscreen]);
+
+  // Nothing to show full screen once the camera/clip is gone.
+  useEffect(() => {
+    if (fullscreen && !videoURL && !liveCameraActive) void exitFullscreen();
+  }, [fullscreen, videoURL, liveCameraActive]);
+
   return (
     <main className="app">
+      <style>{APP_CSS}</style>
       <header className="topbar">
         <div className="brand">
           <span className="brand-icon">A</span>
@@ -678,7 +810,33 @@ export default function App() {
             </span>
           </div>
 
-          <div className="video-stage">
+          <div
+            ref={stageRef}
+            className={fullscreen ? "video-stage is-fullscreen" : "video-stage"}
+          >
+            {(videoURL || liveCameraActive) && (
+              <button
+                type="button"
+                className="fs-toggle"
+                onClick={() => void (fullscreen ? exitFullscreen() : enterFullscreen())}
+                aria-label={fullscreen ? "Exit full screen" : "Open preview full screen"}
+              >
+                {fullscreen ? "✕ EXIT" : "⛶ FULL SCREEN"}
+              </button>
+            )}
+            {fullscreen && (
+              <div className="fs-hud" role="status" aria-live="polite">
+                <span className="fs-status">{aiStatus}</span>
+                <button
+                  type="button"
+                  className="fs-track"
+                  onClick={() => setTracking(!tracking)}
+                  aria-pressed={tracking}
+                >
+                  TRACKING {tracking ? "ON" : "OFF"}
+                </button>
+              </div>
+            )}
             {(videoURL || liveCameraActive) ? (
               <video
                 ref={videoRef}
